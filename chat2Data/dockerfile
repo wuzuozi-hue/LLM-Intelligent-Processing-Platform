@@ -1,0 +1,58 @@
+# The course repository omits these runtime libraries from bin/dependLib.
+FROM crpi-50dgs1uofzodc9pn.cn-chengdu.personal.cr.aliyuncs.com/dev-envronment/dev-environment:1.0 AS course-libs
+RUN set -eu; mkdir /chat2data-libs; \
+    for name in libetcd-cpp-api.so libodb-2.5.0-b.27.so libodb-mysql-2.5.0-b.27.so libfastcommon.so libfdfsclient.so libserverframe.so; do \
+        source="$(find /usr /opt -name "$name" -print -quit)"; \
+        if [ -z "$source" ]; then echo "Course dependency missing: $name" >&2; exit 1; fi; \
+        cp -L "$source" "/chat2data-libs/$name"; \
+    done
+
+FROM course-libs AS user-builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libavformat-dev libavcodec-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN git init /tmp/bite-scaffold \
+    && git -C /tmp/bite-scaffold fetch --depth 1 https://gitee.com/zhibite-edu/cpp-microservice-scaffold.git 693e7e10ae5923d0605ad8fe39c78676d6d46a04 \
+    && git -C /tmp/bite-scaffold checkout --detach FETCH_HEAD \
+    && cmake -S /tmp/bite-scaffold -B /tmp/bite-scaffold/build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /tmp/bite-scaffold/build --parallel 2 \
+    && cmake --install /tmp/bite-scaffold/build
+WORKDIR /source
+COPY CMakeLists.txt ./
+COPY common/ ./common/
+COPY data/ ./data/
+COPY proto/ ./proto/
+COPY svc_userService/ ./svc_userService/
+RUN cmake -S . -B build -DCHAT2DATA_USER_ONLY=ON \
+    && cmake --build build --target UserService --parallel 2
+
+FROM ubuntu:22.04
+WORKDIR /home/chat2Data
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl gettext-base \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY bin/AIService bin/dbService bin/ExcelParserService bin/FileService bin/GatewayService bin/NotifyService ./
+COPY --from=user-builder /source/bin/UserService ./UserService
+COPY bin/chat2DataT.conf bin/chatDB.db entrypoint.sh ./
+COPY bin/www/ ./www/
+COPY bin/dependLib/ /opt/chat2data/lib/
+COPY --from=course-libs /chat2data-libs/ /opt/chat2data/lib/
+
+# The base image supplies glibc and its loader as a matched pair.
+RUN rm -f /opt/chat2data/lib/libc.so.6 /opt/chat2data/lib/libm.so.6 \
+          /opt/chat2data/lib/libpthread.so.0 /opt/chat2data/lib/libresolv.so.2 \
+    && ln -s libmysqlclient.so.21 /opt/chat2data/lib/libmysqlclient-21.so \
+    && chmod +x AIService dbService ExcelParserService FileService GatewayService NotifyService UserService \
+    && sed -i 's/\r$//' entrypoint.sh chat2DataT.conf
+
+ENV LD_LIBRARY_PATH=/opt/chat2data/lib
+RUN set -eu; \
+    for service in AIService dbService ExcelParserService FileService GatewayService NotifyService UserService; do \
+        result="$(ldd -r "./$service" 2>&1)" || { printf '%s\n' "$result" >&2; exit 1; }; \
+        if printf '%s\n' "$result" | grep -E 'not found|undefined symbol'; then \
+            echo "Missing runtime dependency for $service" >&2; exit 1; \
+        fi; \
+    done
+ENTRYPOINT ["/bin/bash", "/home/chat2Data/entrypoint.sh"]

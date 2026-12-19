@@ -1,0 +1,178 @@
+name: chat2data-local
+
+x-app: &app
+  image: ${CHAT2DATA_IMAGE:-chat2data-local:course}
+  platform: linux/amd64
+  build:
+    context: .
+    dockerfile: dockerfile
+  environment: &app-env
+    MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-chat2data-dev-mysql}
+    REDIS_PASSWORD: ${REDIS_PASSWORD:-chat2data-dev-redis}
+    CHAT2DATA_MAIL_URL: ${CHAT2DATA_MAIL_URL:-}
+    CHAT2DATA_OLLAMA_MODEL: ${CHAT2DATA_OLLAMA_MODEL:-}
+    CHAT2DATA_OLLAMA_ENDPOINT: ${CHAT2DATA_OLLAMA_ENDPOINT:-http://host.docker.internal:11434}
+  depends_on:
+    dev-mysql: {condition: service_healthy}
+    dev-redis: {condition: service_healthy}
+    dev-etcd: {condition: service_healthy}
+    dev-storage: {condition: service_started}
+  restart: on-failure
+
+services:
+  dev-mysql:
+    image: crpi-l2mxiaa0yapq1c5e.cn-chengdu.personal.cr.aliyuncs.com/bite-dev-environment/mysql-dev:1.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-chat2data-dev-mysql}
+      MYSQL_ROOT_HOST: '%'
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./data/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysql -h127.0.0.1 -uroot -Nse "SELECT COUNT(*) FROM chat2Data.tbl_chatSession"']
+      interval: 5s
+      timeout: 4s
+      retries: 30
+
+  dev-redis:
+    image: crpi-l2mxiaa0yapq1c5e.cn-chengdu.personal.cr.aliyuncs.com/bite-dev-environment/redis-dev:1.0
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-chat2data-dev-redis}
+    command: ['sh', '-ec', 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"']
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD-SHELL', 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  dev-etcd:
+    image: crpi-l2mxiaa0yapq1c5e.cn-chengdu.personal.cr.aliyuncs.com/bite-dev-environment/etcd-dev:1.0
+    environment:
+      ETCDCTL_API: '3'
+      ETCD_NAME: etcd-s1
+      ETCD_DATA_DIR: /var/lib/etcd
+      ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+      ETCD_ADVERTISE_CLIENT_URLS: http://dev-etcd:2379
+    volumes:
+      - etcd-data:/var/lib/etcd
+    healthcheck:
+      test: ['CMD', 'etcdctl', 'endpoint', 'health']
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  dev-tracker:
+    image: &fastdfs crpi-l2mxiaa0yapq1c5e.cn-chengdu.personal.cr.aliyuncs.com/bite-dev-environment/fastdfs-dev:1.0
+    environment:
+      TRACKER_SERVER_PORT: '22122'
+    command: ['tracker']
+    volumes:
+      - fastdfs-tracker-data:/opt/fastdfs
+    restart: on-failure
+
+  dev-storage:
+    image: *fastdfs
+    environment:
+      TRACKER_SERVER_ADDR: dev-tracker
+      TRACKER_SERVER_PORT: '22122'
+      STORAGE_SERVER_PORT: '23000'
+    command: ['storage']
+    volumes:
+      - fastdfs-storage-data:/opt/fastdfs
+    depends_on: [dev-tracker]
+    restart: on-failure
+
+  gateway:
+    <<: *app
+    volumes:
+      - ./bin/www:/home/chat2Data/www:ro
+    environment:
+      <<: *app-env
+      BIN_NAME: GatewayService
+      LISTEN_PORT: '8000'
+      SVC_SERVICE_NAME: GatewayService
+      SVC_SERVICE_ADDR: gateway:8000
+    ports:
+      - '${CHAT2DATA_BIND:-127.0.0.1}:${CHAT2DATA_PORT:-8000}:8000'
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:8000/health']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  user:
+    <<: *app
+    environment:
+      <<: *app-env
+      CHAT2DATA_SMS_ENABLED: "${CHAT2DATA_SMS_APIKEY:+configured}"
+      BIN_NAME: UserService
+      LISTEN_PORT: '8001'
+      SVC_SERVICE_NAME: UserService
+      SVC_SERVICE_ADDR: user:8001
+
+  notify:
+    <<: *app
+    environment:
+      <<: *app-env
+      CHAT2DATA_SMS_APIKEY: ${CHAT2DATA_SMS_APIKEY:-}
+      CHAT2DATA_SMS_TEMPLATE: ${CHAT2DATA_SMS_TEMPLATE:-}
+      CHAT2DATA_MAIL_USER: ${CHAT2DATA_MAIL_USER:-}
+      CHAT2DATA_MAIL_PASSWORD: ${CHAT2DATA_MAIL_PASSWORD:-}
+      CHAT2DATA_MAIL_FROM: ${CHAT2DATA_MAIL_FROM:-}
+      BIN_NAME: NotifyService
+      LISTEN_PORT: '8002'
+      SVC_SERVICE_NAME: NotifyService
+      SVC_SERVICE_ADDR: notify:8002
+
+  excel:
+    <<: *app
+    environment:
+      <<: *app-env
+      BIN_NAME: ExcelParserService
+      LISTEN_PORT: '8003'
+      SVC_SERVICE_NAME: ExcelParserService
+      SVC_SERVICE_ADDR: excel:8003
+
+  file:
+    <<: *app
+    environment:
+      <<: *app-env
+      BIN_NAME: FileService
+      LISTEN_PORT: '8004'
+      SVC_SERVICE_NAME: FileService
+      SVC_SERVICE_ADDR: file:8004
+
+  database:
+    <<: *app
+    environment:
+      <<: *app-env
+      BIN_NAME: dbService
+      LISTEN_PORT: '8005'
+      SVC_SERVICE_NAME: DatabaseService
+      SVC_SERVICE_ADDR: database:8005
+
+  ai:
+    <<: *app
+    volumes:
+      - ./state/ai:/var/lib/chat2data
+    entrypoint: ["/bin/bash", "-ec", "ln -sf /var/lib/chat2data/chatDB.db /home/chat2Data/chatDB.db && exec /bin/bash /home/chat2Data/entrypoint.sh"]
+    environment:
+      <<: *app-env
+      BIN_NAME: AIService
+      LISTEN_PORT: '8006'
+      SVC_SERVICE_NAME: AIService
+      SVC_SERVICE_ADDR: ai:8006
+      deepseek_apikey: ${deepseek_apikey:-}
+      chatgpt_apikey: ${chatgpt_apikey:-}
+      gemini_apikey: ${gemini_apikey:-}
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+
+volumes:
+  mysql-data:
+  redis-data:
+  etcd-data:
+  fastdfs-tracker-data:
+  fastdfs-storage-data:

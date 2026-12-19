@@ -1,0 +1,7 @@
+# Reuse the verified Linux runtime and overwrite every application executable.
+FROM chat2data-local:course
+WORKDIR /home/chat2Data
+COPY --chmod=755 bin/AIService bin/dbService bin/ExcelParserService bin/FileService bin/GatewayService bin/NotifyService bin/UserService ./
+RUN set -eu; for service in AIService dbService ExcelParserService FileService GatewayService NotifyService UserService; do \
+    result="$(ldd -r "./$service" 2>&1)" || { echo "$result"; exit 1; }; \
+    if echo "$result" | grep -E 'not found|undefined symbol'; then exit 1; fi; done

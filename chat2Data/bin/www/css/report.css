@@ -1,0 +1,23 @@
+.report-tools, .report-dialog form, .report-dialog footer {display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 0}
+.report-dialog form {justify-content:space-between}
+.report-dialog {margin:auto;width:min(680px,92vw);border:none;padding:16px 24px;border-radius:16px;color:#19324a}
+.report-dialog::backdrop {background:#13294788}
+.report-dialog pre {background:#f2f6fb;padding:18px;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:56vh;font:14px/1.8 system-ui}
+.report-dialog small {color:#536278}
+.report-tools button,.excel-header button,.report-dialog button {background:#edf1ff;color:#394baa;border:1px solid #cbd5ff;padding:7px 12px;border-radius:8px;cursor:pointer;flex-shrink:0}
+.excel-header {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.excel-header h4 {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.report-tools button:hover,.excel-header button:hover,.report-dialog button:hover {background:#394baa;color:white}
+
+.findings-container:has(.findings-list:empty){display:none}
+.analysis-result-panel .chart-result-container{padding:0;min-height:0;height:auto}
+.analysis-result-panel .result-section{padding:14px;margin-bottom:12px}
+.result-content .analysis-result-panel{padding:12px}
+.input-area textarea{padding-right:78px}
+
+.query-inspector{font-size:14px;padding:10px 12px;background:#f0f6fc;color:#24476b;border-radius:8px;overflow:auto}
+.query-inspector summary{cursor:pointer}
+.query-inspector pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:14px 0}
+.query-inspector table{width:100%;border-collapse:collapse}
+.query-inspector td{border-bottom:1px solid #d2e0f1;padding:6px}
+.query-inspector tr:first-child{font-weight:bold}

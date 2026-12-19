@@ -1,0 +1,14 @@
+.auth-tabs {gap:3px}
+.auth-tabs .auth-tab {padding:12px 2px;font-size:clamp(13px,3.5vw,15px);white-space:nowrap}
+.otp-bind summary {cursor:pointer;color:#4158b0;font-weight:600}
+.otp-form {display:grid;gap:10px;max-width:430px;text-align:left;margin:16px auto 0;color:#25334a;font-size:14px}
+.otp-form .otp-hint {line-height:1.6;color:#59697f;margin:0 0 6px}
+.otp-form .form-input {display:block;min-width:0;width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:9px;font-size:16px;box-sizing:border-box}
+.otp-form label input {margin-top:8px}
+.otp-row {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
+.otp-form button {padding:12px;border:0;border-radius:9px;cursor:pointer;font-size:15px;background:#485ac4;color:white}
+.otp-form [data-send] {background:#edf1ff;color:#3347a8}
+.otp-form button:disabled {opacity:.62;cursor:default}
+.otp-form [role=status] {min-height:20px;line-height:1.5;margin:0;color:#147259}
+.otp-form [role=status].error {color:#ba2e36}
+@media(max-width:440px){.auth-tab i {display:none}}
