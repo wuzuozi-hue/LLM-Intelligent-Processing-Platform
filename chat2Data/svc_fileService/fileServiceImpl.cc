@@ -141,7 +141,9 @@ void FileServiceImpl::UploadFile(google::protobuf::RpcController* controller,
         // 6. 上传文件数据到FastDFS中
         // 在该方法的内部，将文件数据上传到FastDFS中之后，还需要通过excel解析子服务解析Excel文件内容
         // 解析完成之后，通过数据库子服务将解析的结果保存到数据库中
-        _fileBusiness->uploadExcelFile(sessionId, fileId, userId, fileInfo._fileName, fileData);
+        if (request->poll()) response->set_state(_fileBusiness->state(fileId));
+        else if (request->background()) response->set_state(_fileBusiness->enqueue(fileInfo,fileData));
+        else _fileBusiness->uploadExcelFile(sessionId, fileId, userId, fileInfo._fileName, fileData);
 
         // 7. 返回rpc响应
         response->set_request_id(requestId);
@@ -151,6 +153,10 @@ void FileServiceImpl::UploadFile(google::protobuf::RpcController* controller,
         response->set_request_id(requestId);
         response->set_error_code(static_cast<int32_t>(e.getErrorCode()));
         response->set_error_msg(chat2Data::error2String(e.getErrorCode()));
+    } catch (const std::exception&) {
+        response->set_request_id(requestId);
+        response->set_error_code(static_cast<int32_t>(chat2Data::ErrorCode::FILE_EXCEL_PARSE_FAILED));
+        response->set_error_msg("Import unavailable");
     }
 }
 
@@ -473,6 +479,7 @@ void FileServiceImpl::GetWorksheetDBTables(google::protobuf::RpcController* cont
     }
 
     try {
+        _fileBusiness->getFileInfo(fileId, request->user_id());
         // 4. 获取worksheet对应的数据库表名列表
         std::vector<std::string> worksheetTables = _fileBusiness->getWorksheetDBTables(fileId);
 

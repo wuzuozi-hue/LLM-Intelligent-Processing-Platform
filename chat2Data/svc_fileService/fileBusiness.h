@@ -1,3 +1,5 @@
+#include <thread>
+#include <atomic>
 #pragma once
 
 #include <string>
@@ -23,7 +25,10 @@ class FileBusiness {
 public:
     FileBusiness(std::shared_ptr<FileInfoData> fileInfoData,
                  std::shared_ptr<WorksheetData> worksheetData,
-                 std::shared_ptr<biterpc::SvcChannels> svcChannels);
+                 std::shared_ptr<biterpc::SvcChannels> svcChannels, std::shared_ptr<sw::redis::Redis> redis);
+    ~FileBusiness();
+    std::string enqueue(const FileInfo& file,const std::string& bytes);
+    std::string state(const std::string& id);
 
     // 对应上传文件信息的RPC接口：将文件信息保存或更新到MySQL数据库和Redis缓存
     std::string saveFileInfo(const FileInfo& fileInfo);
@@ -87,6 +92,13 @@ private:
                                                                 int32_t pageSize);
 
 private:
+    void runImports();
+    void finishImport(const std::string& source,const std::string& id);
+    std::string storeExcel(const std::string& fileId,const std::string& fileName,const std::string& fileData);
+    std::shared_ptr<sw::redis::Redis> queue;
+    std::atomic<bool> stopping{false};
+    std::thread consumer;
+    std::mutex enqueueMutex;
     std::shared_ptr<FileInfoData> _fileInfoData;           // 通过该实例指针访问MySQL和Redis---tbl_fileInfo
     std::shared_ptr<WorksheetData> _worksheetData;        // 通过该实例指针访问MySQL和Redis---tbl_worksheet
     std::shared_ptr<biterpc::SvcChannels> _svcChannels;   // 通过该实例指针获取其他RPC服务节点

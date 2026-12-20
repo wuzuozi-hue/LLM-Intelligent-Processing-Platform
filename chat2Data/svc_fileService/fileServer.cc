@@ -111,7 +111,7 @@ std::shared_ptr<FileServer> FileServerBuilder::build() {
     std::shared_ptr<FileBusiness> fileBusiness = std::make_shared<FileBusiness>(
         fileInfoData,
         worksheetData,
-        _svcChannels
+        _svcChannels, redis
     );
 
     // 7. 实例化接口层对象

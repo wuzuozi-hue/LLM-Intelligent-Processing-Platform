@@ -1,3 +1,4 @@
+#include "../common/analysisSql.h"
 #include <bite_scaffold/log.h>
 #include <jsoncpp/json/value.h>
 #include <jsoncpp/json/reader.h>
@@ -74,7 +75,6 @@ void AIMessageHandler::sendMessage(const SendMessageContext& context, SendMessag
         // 5. 构建分析提示词
         INF("==========构建分析提示词===========");
         std::string analysisPrompt = buildAnalysisPrompt(context._message, dbTypeStr, tables);
-        INF("分析提示词：{}", analysisPrompt);
 
         // 6. 发送分析消息给模型（流式）
         INF("==========发送分析阶段消息===========");
@@ -94,26 +94,35 @@ void AIMessageHandler::sendMessage(const SendMessageContext& context, SendMessag
             WRN("SQL语句为空");
             throw chat2Data::Chat2DataException(chat2Data::ErrorCode::AI_SEND_MESSAGE_FAILED);
         }
-        INF("提取到的SQL语句：{}", sql);
 
         // 9. 规范化SQL
         INF("==========规范化SQL语句===========");
-        sql = normalizeSql(sql);
-        INF("规范化后的SQL语句：{}", sql);
+        chat2Data::AnalysisSql(sql).parse(tableNames);
 
         // 10. 执行SQL
         INF("==========开始执行SQL语句===========");
         SqlExecuteResult sqlResult = executeSql(context._sessionId, dbConnectId, sql);
         INF("==========执行SQL语句完成===========");
 
+        if (!sqlResult._success) throw std::runtime_error("统计查询失败");
         // 11. 构建总结提示词. 注意：将sql执行结果转换为json字符串
         INF("==========构建总结提示词===========");
         std::string summaryPrompt = buildSummaryPrompt(context._message, buildSqlResultJson(sqlResult));
-        INF("总结提示词：{}", summaryPrompt);
 
         // 12. 发送总结消息给模型（流式）
         INF("==========发送总结阶段消息===========");
-        std::string summaryResponse = sendMessageToModel(context._chatSessionId, summaryPrompt, writeChunk);
+        bool generated=false;
+        auto generate=[&] {
+            generated=true;
+            auto text=sendMessageToModel(context._chatSessionId, summaryPrompt, writeChunk);
+            auto parsed=biteutil::JSON::unserialize(text);
+            if(!parsed || !parsed->isObject() || !(*parsed)["summary"].isString())
+                throw std::runtime_error("模型未返回有效报告");
+            return text;
+        };
+        static SummaryCache cache;
+        auto key=SummaryCache::key({owner,modelName,dbConnectId,context._fileId,sql,summaryPrompt});
+        auto summaryResponse=reportStore ? cache.get(key,*reportStore,generate) : generate();
         INF("==========总结阶段消息处理完成===========");
 
         // 13. 提取总结内容和图表类型
@@ -126,24 +135,23 @@ void AIMessageHandler::sendMessage(const SendMessageContext& context, SendMessag
         std::string displayType = getDisplayType(summaryResponse);
 
         // 14. 构建最终响应（传入完整的summaryResponse以保留taskStatus、keyFindings字段）
-        INF("总结内容：{}", summaryContent);
         INF("图表类型：{}", displayType);
         std::string finalResponse = buildFinalResponse(summaryResponse, displayType, sqlResult);
-        INF("最终响应：{}", finalResponse);
 
+        // Persist before reporting completion, including cache hits.
+        updateLastAssistantMessage(context._chatSessionId, finalResponse, !generated);
         // 15. 发送最终响应
         INF("==========发送最终响应===========");
         pushMessage("<CHART_DATA>" + finalResponse + "</CHART_DATA>",false, writeChunk);
         pushMessage("",true, writeChunk);
         INF("==========发送最终响应完成===========");
-        INF("最终响应结果：{}", finalResponse);
 
         // 16. 更新会话活跃时间和消息数，并更新会话标题
         std::string title = extractTitleFromFirstAssistantMessage(context._chatSessionId);
         updateSessionActivity(context._chatSessionId, title);
 
         // 17. 更新ChatSDK底层sqlite中最近一条assistant消息更新为最终json
-        updateLastAssistantMessage(context._chatSessionId, finalResponse);
+
 
     } catch (const chat2Data::Chat2DataException& e) {
         ERR("Chat2DataException in sendMessage: code={}, msg={}",
@@ -157,7 +165,7 @@ void AIMessageHandler::sendMessage(const SendMessageContext& context, SendMessag
     }
 }
 
-std::vector<std::string> AIMessageHandler::getExcelWorksheetTables(const std::string& sessionId, const std::string& fileId) {
+std::vector<std::string> AIMessageHandler::getExcelWorksheetTables(const std::string& sessionId, const std::string& fileId, const std::string& userId) {
     std::vector<std::string> result;
 
     // 通过文件子服务获取Excel文件的worksheet数据库表名列表
@@ -172,6 +180,7 @@ std::vector<std::string> AIMessageHandler::getExcelWorksheetTables(const std::st
     request.set_request_id(chat2Data::Utils::generateUuid());
     request.set_session_id(sessionId);
     request.set_file_id(fileId);
+    request.set_user_id(userId);
 
     // 发起RPC调用
     chat2Data::fileService::GetWorksheetDBTablesResponse response;
@@ -321,6 +330,8 @@ SqlExecuteResult AIMessageHandler::executeSql(const std::string& sessionId, cons
     // 发起RPC调用
     chat2Data::DatabaseService::ExecuteSQLResponse rpcResponse;
     brpc::Controller controller;
+    rpcRequest.set_user_id(owner);
+    controller.set_timeout_ms(12000);
     stub.ExecuteSQL(&controller, &rpcRequest, &rpcResponse, nullptr);
 
     // 检测RPC调用是否成功
@@ -418,6 +429,7 @@ void AIMessageHandler::sendPlainMessage(const SendMessageContext& context, SendM
     try {
         // 发送消息给模型
         std::string response = sendMessageToModel(context._chatSessionId, context._message, writeChunk);
+        pushMessage("",true,writeChunk);
 
         // 更新会话活跃时间和消息数，并更新会话标题
         std::string title = extractTitleFromFirstAssistantMessage(context._chatSessionId);
@@ -456,6 +468,9 @@ std::vector<TableSchemaInfo> AIMessageHandler::getDataSourceInfo(const std::stri
             request.set_request_id(chat2Data::Utils::generateUuid());
             request.set_session_id(sessionId);
             request.set_db_connect_id(dbConnectId);
+            if(tableName.find_first_of("\x60\\")!=std::string::npos || tableName.size()>256)
+                throw std::invalid_argument("invalid table name");
+            request.set_user_id(owner);
             request.set_table_name(tableName);
 
             // 1.2 发送RPC请求
@@ -479,37 +494,7 @@ std::vector<TableSchemaInfo> AIMessageHandler::getDataSourceInfo(const std::stri
             INF("获取{}表结构成功，表结构为：{}", tableName, info._schema);
         }
 
-        // 2. 获取采样数据，限制条数为5
-        {
-            INF("开始获取{}表采样数据", tableName);
-            // 2.1 构建RPC请求
-            chat2Data::DatabaseService::GetSampleDataRequest request;
-            request.set_request_id(chat2Data::Utils::generateUuid());
-            request.set_session_id(sessionId);
-            request.set_db_connect_id(dbConnectId);
-            request.set_table_name(tableName);
-            request.set_limit(SAMPLE_DATA_LIMIT);
-
-            // 2.2 发送RPC请求
-            chat2Data::DatabaseService::GetSampleDataResponse response;
-            brpc::Controller controller;
-            stub.GetSampleData(&controller, &request, &response, nullptr);
-
-            // 2.3 检测RPC调用是否成功
-            if (controller.Failed()) {
-                ERR("GetSampleData RPC failed: {}", controller.ErrorText());
-                throw chat2Data::Chat2DataException(chat2Data::ErrorCode::AI_SEND_MESSAGE_FAILED);
-            }
-            if (response.error_code() != 0) {
-                ERR("GetSampleData failed: errorCode={}, errorMsg={}",
-                    response.error_code(), response.error_msg());
-                throw chat2Data::Chat2DataException(chat2Data::ErrorCode::AI_SEND_MESSAGE_FAILED);
-            }
-            // 2.4 解析RPC响应
-            info._sampleData = response.sample_data();
-            INF("获取{}表采样数据成功，采样数据为：{}", tableName, info._sampleData);
-        }
-
+        // Do not send raw sample rows to the model.
         result.push_back(info);
     }
 
@@ -695,8 +680,10 @@ std::string AIMessageHandler::getDatabaseTypeString(chat2Data::AiService::DataTy
 std::vector<std::string> AIMessageHandler::getDatabaseTables(const SendMessageContext& context){
     std::vector<std::string> tableNames;
     if (context._chatType == "excel") {
-        tableNames = getExcelWorksheetTables(context._sessionId, context._fileId);
+        tableNames = getExcelWorksheetTables(context._sessionId, context._fileId, context._userId);
     } else if (context._chatType == "database") {
+        if (context._tableNames.empty() || context._dbConnectId.empty() || context._dbConnectId=="excel_default")
+            throw std::invalid_argument("missing external connection");
         tableNames = getDatabaseTables(context._tableNames[0]);
     } else {
         WRN("Unknown chat type: {}", context._chatType);
@@ -949,7 +936,7 @@ std::string AIMessageHandler::getChatDBPath() {
     return dbPath;
 }
 
-void AIMessageHandler::updateLastAssistantMessage(const std::string& chatSessionId, const std::string& finalJson) {
+void AIMessageHandler::updateLastAssistantMessage(const std::string& chatSessionId, const std::string& finalJson, bool append) {
     // 1. 获取数据库路径
     std::string dbPath = getChatDBPath();
     if (dbPath.empty()) {
@@ -976,11 +963,16 @@ void AIMessageHandler::updateLastAssistantMessage(const std::string& chatSession
         WHERE message_id = (
             SELECT message_id FROM messages
             WHERE session_id = ? AND role = 'assistant'
-            ORDER BY timestamp DESC
+            ORDER BY timestamp DESC, rowid DESC
             LIMIT 1
         );
     )";
 
+    sqlite3_busy_timeout(db,3000);
+    if (append) updateSQL=R"(
+        INSERT INTO messages(content,session_id,message_id,role,timestamp)
+        VALUES(?,?,lower(hex(randomblob(16))),'assistant',strftime('%s','now'))
+    )";
     // 4. 准备并执行SQL语句
     sqlite3_stmt* stmt = nullptr;
     rc = sqlite3_prepare_v2(db, updateSQL.c_str(), -1, &stmt, nullptr);

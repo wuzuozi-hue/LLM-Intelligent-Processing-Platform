@@ -1,3 +1,4 @@
+#include <mutex>
 #pragma once
 
 #include <sqlite3.h>
@@ -54,6 +55,7 @@ private:
 
 private:
     SQLiteConfig _config;
+    std::recursive_mutex handleLock;
     sqlite3* _db = nullptr;
     bool _connected = false;
 };

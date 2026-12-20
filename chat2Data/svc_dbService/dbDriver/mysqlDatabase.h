@@ -1,3 +1,4 @@
+#include <mutex>
 #pragma once
 
 #include <mysql/mysql.h>
@@ -57,6 +58,7 @@ private:
 
 private:
     MySQLConfig _config;              // MySQL数据库配置
+    std::recursive_mutex handleLock;
     MYSQL* _mysql = nullptr;          // MySQL连接句柄
     bool _connected = false;         // 是否已连接
 };

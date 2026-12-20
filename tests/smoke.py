@@ -3,7 +3,8 @@ from pathlib import Path
 import io, json, sys, uuid
 from urllib import request, parse, error
 from openpyxl import Workbook
-base='http://127.0.0.1:8000'
+import os
+base='http://127.0.0.1:'+str(int(os.getenv('LAB_PORT','8000')))
 marker=uuid.uuid4().hex[:8]
 nick='smoke'+marker
 pw='Test9'+uuid.uuid4().hex[:12]
@@ -38,6 +39,9 @@ print('AI model-list endpoint OK', flush=True)
 workbook=Workbook()
 workbook.active.append(['item','quantity'])
 workbook.active.append(['smoke_probe',11])
+if '--retry' in sys.argv:
+    workbook.active.title='Data-A'
+    workbook.create_sheet('Data_A').append(['item','quantity'])
 buffer=io.BytesIO()
 workbook.save(buffer)
 body=buffer.getvalue()
@@ -45,6 +49,17 @@ dbid=cid=fid=None
 try:
     fid=call('/api/file/upload/info',{'sessionId':sid,'fileInfo':{'filename':'smoke.xlsx','fileExt':'xlsx','fileSize':len(body)}})['result']['fileId']
     query='?'+parse.urlencode({'requestId':'smoke-'+marker,'sessionId':sid,'fileId':fid})
+    if '--retry' in sys.argv:
+        import time
+        states=[call('/api/file/upload'+query+'&background',raw=body)['data']['state']]
+        for _ in range(30):
+            time.sleep(1)
+            states.append(call('/api/file/upload'+query+'&poll',raw=b'')['data']['state'])
+            if states[-1]=='failed':
+                break
+        print('Import states',states)
+        assert 'retry' in states and states[-1]=='failed'
+        raise SystemExit(0)
     call('/api/file/upload'+query,raw=body)
     print('Excel upload OK', flush=True)
     result=call('/api/file/preview',{'sessionId':sid,'fileId':fid,'pageNumber':1,'pageSize':25})['result']

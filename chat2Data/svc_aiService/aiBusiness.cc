@@ -1,4 +1,5 @@
 #include "aiBusiness.h"
+#include <unordered_set>
 #include "../common/errorHandler.h"
 #include <bite_scaffold/log.h>
 #include <bite_scaffold/util.h>
@@ -9,10 +10,10 @@ namespace aiService {
 
 AIBusiness::AIBusiness(std::shared_ptr<ai_chat_sdk::ChatSDK> chatSdk,
                        std::shared_ptr<ChatSessionMgr> chatSessionMgr,
-                       std::shared_ptr<biterpc::SvcChannels> svcChannels)
+                       std::shared_ptr<biterpc::SvcChannels> svcChannels, std::shared_ptr<sw::redis::Redis> redis)
     : _chatSdk(chatSdk)
     , _chatSessionMgr(chatSessionMgr)
-    , _svcChannels(svcChannels) {
+    , _svcChannels(svcChannels), _redis(redis) {
     INF("AIBusiness initialized");
 }
 
@@ -208,8 +209,38 @@ void AIBusiness::sendMessage(const SendMessageContext& context,
         throw chat2Data::Chat2DataException(chat2Data::ErrorCode::AI_CHATSESSION_NOT_OWNED_BY_USER);
     }
 
-    // 开启独立线程处理消息发送，避免RPC调用长时间阻塞
-    std::thread([this, context, progressiveAttachment]() {
+    auto reject = [progressiveAttachment](std::string why) {
+        auto msg = "data: error: " + why + "\n\ndata: [DONE]\n\n";
+        progressiveAttachment->Write(msg.data(), msg.size());
+    };
+    auto session = _chatSessionMgr->getChatSessionBySessionId(context._chatSessionId);
+    if (!session || (context._chatType=="excel" && session->_fileId!=context._fileId)) {
+        reject("请先关联当前文件");
+        return;
+    }
+    try {
+        auto key="analysis:rate:"+context._userId;
+        if (_redis->eval<long long>("local n=redis.call('incr',KEYS[1]); if n==1 then redis.call('expire',KEYS[1],60) end;return n",{key},{std::string("v1")})>30) {
+            reject("每分钟请求过多");return;
+        }
+    } catch (...) { WRN("Rate limiter unavailable; using local admission"); }
+    // Keep SDK session histories ordered, even when other users run concurrently.
+    static std::mutex guard;
+    static std::unordered_set<std::string> active;
+    {
+        std::lock_guard<std::mutex> lock(guard);
+        if (!active.insert(context._chatSessionId).second) {
+            reject("当前会话正在分析"); return;
+        }
+    }
+    auto permit = std::shared_ptr<void>(nullptr,[id=context._chatSessionId](void*){
+        std::lock_guard<std::mutex> lock(guard);
+        active.erase(id);
+    });
+    if (!_pool.submit(context._userId, std::chrono::seconds(30),
+       [sdk=_chatSdk, mgr=_chatSessionMgr, channels=_svcChannels, context,
+        progressiveAttachment,permit,reject,store=_redis,model=session->_modelName](bool expired) {
+        if (expired) { reject("排队超时"); return; }
         try {
             // 定义writeChunk回调，用于将模型回复分块推送给客户端
             // 注意：客户端自己会组织SSE格式，这里直接发送原始数据块
@@ -227,19 +258,21 @@ void AIBusiness::sendMessage(const SendMessageContext& context,
                 } else {
                     data = "data: " + chunk + "\n\n";
                 }
-                progressiveAttachment->Write(data.c_str(), data.size());
+                if (progressiveAttachment->Write(data.c_str(), data.size()) != 0) throw std::runtime_error("client disconnected");
             };
 
             // 创建AIMessageHandler并调用sendMessage完成业务逻辑
-            AIMessageHandler handler(_chatSdk, _chatSessionMgr, _svcChannels);
+            AIMessageHandler handler(sdk, mgr, channels);
+            handler.reportStore=store;
+            handler.modelName=model;
+            handler.owner=context._userId;
             handler.sendMessage(context, writeChunk);
         } catch (const std::exception& e) {
             ERR("Exception in sendMessage thread: {}", e.what());
             // 发送错误信息给客户端
-            std::string errorData = "error: " + std::string(e.what()) + "\n[DONE]";
-            progressiveAttachment->Write(errorData.c_str(), errorData.size());
+            reject("分析未完成");
         }
-    }).detach();
+    })) reject("请求过多，请稍后再试");
 }
 
 } // namespace aiService

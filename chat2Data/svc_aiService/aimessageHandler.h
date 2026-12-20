@@ -15,6 +15,7 @@
 #include "../proto/protoCode/userService.pb.h"
 
 #include "common.h"
+#include "summaryCache.h"
 
 // 声明gflags变量（在main.cc中定义）
 DECLARE_string(file_service);
@@ -35,13 +36,16 @@ public:
                      std::shared_ptr<ChatSessionMgr> chatSessionMgr,
                      std::shared_ptr<biterpc::SvcChannels> svcChannels);
 
+    std::shared_ptr<sw::redis::Redis> reportStore;
+    std::string modelName;
+    std::string owner;
     // 发送消息主流程
     // context: 发送消息上下文  writeChunk: 消息回调函数，用于推送消息给前端
     void sendMessage(const SendMessageContext& context, SendMessageCallback writeChunk);
 
 private:
     // Excel场景：获取Excel文件的worksheet数据库表名列表
-    std::vector<std::string> getExcelWorksheetTables(const std::string& sessionId, const std::string& fileId);
+    std::vector<std::string> getExcelWorksheetTables(const std::string& sessionId, const std::string& fileId, const std::string& userId);
 
     // 数据库场景：从请求参数获取表名列表.
     // tableNames中多个表之间以逗号间隔
@@ -129,7 +133,7 @@ private:
     std::string buildSqlResultJson(const SqlExecuteResult& sqlResult);
 
     // 更新ChatSDK底层sqlite中最近一条assistant消息为最终json
-    void updateLastAssistantMessage(const std::string& chatSessionId, const std::string& finalJson);
+    void updateLastAssistantMessage(const std::string& chatSessionId, const std::string& finalJson, bool append);
 
     // 删除ChatSDK底层sqlite中指定会话的最后两条消息
     void removeLastTwoMessages(const std::string& chatSessionId);

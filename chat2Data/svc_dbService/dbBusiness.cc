@@ -1,3 +1,5 @@
+#include "../common/analysisSql.h"
+#include <regex>
 #include <sstream>
 #include <algorithm>
 #include <mutex>
@@ -15,6 +17,13 @@
 #include <bite_scaffold/fdfs.h>
 
 namespace databaseService {
+
+bool DBBusiness::ownsConnection(const std::string& id,const std::string& user) {
+    if (user.empty()) return false;
+    if (id=="excel_default") return true; // file access is checked before resolving sheets
+    auto conn=_connMgr->getConnection(id);
+    return conn && conn->userId==user;
+}
 
 DBBusiness::DBBusiness(std::shared_ptr<DBConnMgr> connMgr, std::shared_ptr<biterpc::SvcChannels> svcChannels, MySQLConfig defaultMySQLConfig)
     : _connMgr(connMgr)
@@ -79,6 +88,13 @@ std::string DBBusiness::connectDatabase(const std::string& userId, const chat2Da
     }
 
     // 4. 将该实例交由连接管理器管理
+    // Only user-provided sources are read-only. Spreadsheet ingestion has a separate connection.
+    if (dbConfig == &mysqlConfig) {
+        auto mode = db->executeModify("SET SESSION TRANSACTION READ ONLY");
+        if (!mode || !mode->success()) {
+            throw chat2Data::Chat2DataException(chat2Data::ErrorCode::DB_CONNECTION_FAILED);
+        }
+    }
     return _connMgr->createConnection(userId, db, false, sqliteFilePath);
 }
 
@@ -199,41 +215,24 @@ chat2Data::DatabaseService::ExecuteSQLResponse DBBusiness::executeSQL(const std:
         return response;
     }
 
-    // 2. 验证SQL语句是否有效
-    std::string normalizedSql = sql;
-    if (!chat2Data::SQLValidator::validate(normalizedSql)) {
+    try { chat2Data::AnalysisSql(sql).parse({},true); }
+    catch (const std::exception&) {
         response.set_error_code(static_cast<int32_t>(chat2Data::ErrorCode::DB_PARAM_INVALID));
-        response.set_error_msg("Invalid SQL statement");
+        response.set_error_msg("Unsupported aggregate");
         return response;
     }
-
-    // 3. 确定SQL语句的类型
-    bool isModify = chat2Data::SQLValidator::isModifySQL(normalizedSql);
-
-    // 4. 检测是否为修改类SQL，修改类SQL需要再备份表上操作
-    std::string sqlToExecute = normalizedSql;
-    if (isModify) {
-        // 4.1 从SQL语句中提取表名
-        std::string tableName = chat2Data::SQLValidator::extractTableName(normalizedSql);
-
-        // 4.2 将原表进行备份
-        std::string tempTableName = backupTable(connectionId, tableName);
-        if (tempTableName.empty()) {
-            response.set_error_code(static_cast<int32_t>(chat2Data::ErrorCode::DB_BACKUP_TABLE_FAILED));
-            response.set_error_msg("Failed to backup table");
-            return response;
-        }
-
-        // 4.3 将原sql中的原表名替换为临时表名
-        sqlToExecute = replaceTableNameWithTemp(connectionId, normalizedSql, tableName);
+    // ExecuteSQL is the analysis endpoint. Writes use separate import APIs.
+    if (!chat2Data::SQLValidator::validate(sql) || sql.rfind("SELECT ",0)!=0) {
+        response.set_error_code(static_cast<int32_t>(chat2Data::ErrorCode::DB_PARAM_INVALID));
+        response.set_error_msg("Read-only analysis required");
+        return response;
     }
-
-    // 5. 执行SQL语句
-    std::shared_ptr<QueryResult> result;
-    if (isModify) {
-        result = db->executeModify(sqlToExecute);
-    } else {
-        result = db->executeQuery(sqlToExecute);
+    const bool isModify = false;
+    auto result = db->executeQuery(sql);
+    if (result->_rows.size()>100) {
+        response.set_error_code(static_cast<int32_t>(chat2Data::ErrorCode::DB_PARAM_INVALID));
+        response.set_error_msg("Too many rows");
+        return response;
     }
 
     // 6. 解析查询结果，提取表数据
@@ -321,14 +320,32 @@ chat2Data::DatabaseService::ImportExcelDataResult DBBusiness::importExcelData(co
         throw chat2Data::Chat2DataException(chat2Data::ErrorCode::DB_CONNECTION_NOT_EXISTS);
     }
 
-    // 2. 创建表
-    if (!createTableForWorksheet(connectionId, tableName, worksheetData)) {
+    std::lock_guard<std::mutex> guard(_importMutex);
+    // Load a fresh table. A failed batch never changes the previous snapshot.
+    if (connectionId!="excel_default" || tableName.empty() || tableName.find_first_of("\x60\\")!=std::string::npos)
+        throw chat2Data::Chat2DataException(chat2Data::ErrorCode::DB_PARAM_INVALID);
+    const std::string staging="stg_"+chat2Data::Utils::generateUuid();
+    const std::string old="old_"+chat2Data::Utils::generateUuid();
+    if (!createTableForWorksheet(connectionId, staging, worksheetData)) {
         throw chat2Data::Chat2DataException(chat2Data::ErrorCode::DB_IMPORT_DATA_FAILED);
     }
 
     // 3. 导入数据
-    if (!importWorksheetData(connectionId, tableName, worksheetData)) {
-        throw chat2Data::Chat2DataException(chat2Data::ErrorCode::DB_IMPORT_DATA_FAILED);
+    const auto dest=db->quoteIdentifier(tableName), tmp=db->quoteIdentifier(staging);
+    try {
+        if (!importWorksheetData(connectionId, staging, worksheetData))
+            throw chat2Data::Chat2DataException(chat2Data::ErrorCode::DB_IMPORT_DATA_FAILED);
+        auto names=db->listTables();
+        bool exists=std::find(names.begin(),names.end(),tableName)!=names.end();
+        std::string rename="RENAME TABLE ";
+        if (exists) rename+=dest+" TO "+db->quoteIdentifier(old)+", ";
+        if (!db->executeModify(rename+tmp+" TO "+dest)->success())
+            throw chat2Data::Chat2DataException(chat2Data::ErrorCode::DB_IMPORT_DATA_FAILED);
+        if (exists && !db->executeModify("DROP TABLE "+db->quoteIdentifier(old))->success())
+            WRN("Retained old import table {}",old);
+    } catch (...) {
+        db->executeModify("DROP TABLE IF EXISTS "+tmp);
+        throw;
     }
 
     // 4. 返回导入结果
@@ -569,6 +586,7 @@ bool DBBusiness::createTableForWorksheet(const std::string& connectionId, const 
         first = false;
         const auto& col = columns[i];
         std::string colType = db->convertExcelTypeToSql(col.type());
+        if (col.name().empty() || col.name().find(char(96))!=std::string::npos) return false;
         createSql << db->quoteIdentifier(col.name()) << " " << colType;
     }
     createSql << ")";
@@ -629,7 +647,7 @@ bool DBBusiness::importWorksheetData(const std::string& connectionId, const std:
                     std::string value = row.cells(k).value();
                     std::string colType = colTypes[k];
                     insertSql << convertValueToSqlType(value, colType);
-                    INF("Insert value: {}", value);
+
                 } else {
                     insertSql << "NULL";
                 }
@@ -654,6 +672,9 @@ std::string DBBusiness::convertValueToSqlType(const std::string& value, const st
         return "NULL";
     }
     if (colType == "INTEGER" || colType == "BIGINT" || colType == "DOUBLE" || colType == "FLOAT" || colType == "INT") {
+        static const std::regex number(R"([+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?)");
+        if (value.size()>100 || !std::regex_match(value,number))
+            throw chat2Data::Chat2DataException(chat2Data::ErrorCode::DB_IMPORT_DATA_FAILED);
         return value;
     } else if (colType == "BOOLEAN") {
         if (value == "true" || value == "1" || value == "TRUE") {
@@ -662,13 +683,12 @@ std::string DBBusiness::convertValueToSqlType(const std::string& value, const st
             return "0";
         }
     } else {
-        std::string result = value;
-        size_t pos = 0;
-        while ((pos = result.find("'", pos)) != std::string::npos) {
-            result.replace(pos, 1, "''");
-            pos += 2;
+        static const char digits[]="0123456789abcdef";
+        std::string encoded="X'";
+        for (unsigned char c : value) {
+            encoded += digits[c>>4]; encoded += digits[c&15];
         }
-        return "'" + result + "'";
+        return encoded+"'";
     }
 }
 

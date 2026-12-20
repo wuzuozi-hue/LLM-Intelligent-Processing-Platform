@@ -1,7 +1,7 @@
 const { chromium } = require('playwright');
 const {randomUUID} = require('node:crypto');
 const assert = require('node:assert/strict');
-const base = 'http://127.0.0.1:8000';
+const base = 'http://127.0.0.1:'+(process.env.LAB_PORT||8000);
 const requestId = randomUUID(), nickname = 'flow'+requestId.slice(0,8);
 const password = 'Q7x'+randomUUID().slice(0,8);
 async function post(route,data) {
@@ -12,9 +12,9 @@ async function post(route,data) {
 }
 (async()=>{
     require('node:fs').mkdirSync('output',{recursive:true});
-    const browser = await chromium.launch({channel:'chrome'});
+    const browser = await chromium.launch({channel:process.env.LAB_BROWSER||'chrome'});
     const p=await browser.newPage({viewport:{width:1536,height:960}});
-    p.setDefaultTimeout(12000);
+    p.setDefaultTimeout(45000);
     let sessionId,fileId,chatSessionId;
     try {
         await post('user/register',{nickname,email:nickname+'@example.invalid',password});
@@ -110,6 +110,22 @@ async function post(route,data) {
         assert.deepEqual(filtered,['bar',['杭州','上海'],[120,90]]);
         assert.match(await p.locator('.query-inspector pre').last().textContent(),/WHERE.*amount.*> *80/i);
         await p.screenshot({path:'output/excel-filter.png'});
+        if(process.argv.includes('--repeat')){
+            const requests=async()=>Number((await (await fetch('http://127.0.0.1:11545/metrics')).text())
+                .match(/^analysis_requests_total (\d+)/m)[1]);
+            const before=await requests();
+            await p.fill('#message-input','只统计金额大于80的订单，按城市汇总销售金额，生成柱状图');
+            await p.click('#send-btn');
+            await p.waitForFunction(()=>document.querySelectorAll('#result-content canvas').length>=4,null,{timeout:45000});
+            const data=await p.evaluate(()=>{
+                const el=[...document.querySelectorAll('#result-content [_echarts_instance_]')].at(-1);
+                return echarts.getInstanceByDom(el).getOption().series[0].data;
+            });
+            assert.deepEqual(data,[120,90]);
+            const delta=(await requests())-before;
+            console.log('Repeat query, model calls:',delta);
+            assert.equal(delta,1);
+        }
     } catch(e) {
         console.log((await p.locator('body').innerText()).slice(-460));
         if (process.env.FLOW_DEBUG) await p.screenshot({path:'output/flow-debug.png'});

@@ -1,3 +1,4 @@
+#include <set>
 #include <fstream>
 #include <sys/stat.h>
 #include <jsoncpp/json/json.h>
@@ -14,11 +15,11 @@ namespace fileService {
 
 FileBusiness::FileBusiness(std::shared_ptr<FileInfoData> fileInfoData,
                             std::shared_ptr<WorksheetData> worksheetData,
-                            std::shared_ptr<biterpc::SvcChannels> svcChannels)
-    : _fileInfoData(fileInfoData)
+                            std::shared_ptr<biterpc::SvcChannels> svcChannels, std::shared_ptr<sw::redis::Redis> redis)
+    : queue(redis), _fileInfoData(fileInfoData)
     , _worksheetData(worksheetData)
     , _svcChannels(svcChannels) {
-    INF("FileBusiness initialized");
+    consumer=std::thread([this]{runImports();});
 }
 
 // 保存或更新文件信息到数据库中
@@ -96,6 +97,12 @@ std::string FileBusiness::uploadExcelFile(const std::string& sessionId,
                                          const std::string& userId,
                                          const std::string& fileName,
                                          const std::string& fileData) {
+    auto source=storeExcel(fileId,fileName,fileData);
+    finishImport(source,fileId);
+    return source;
+}
+
+std::string FileBusiness::storeExcel(const std::string& fileId,const std::string& fileName,const std::string& fileData) {
     // 1. 上传文件到FastDFS
     auto fdfsFileIdOpt = uploadToFastDFS(fileData, fileName);
     if (!fdfsFileIdOpt.has_value()) {
@@ -116,29 +123,104 @@ std::string FileBusiness::uploadExcelFile(const std::string& sessionId,
     }
     _fileInfoData->deleteFileInfoCache(fileId);
 
-    // 3. 通过Excel解析子服务获取worksheet的表名列表
-    //    注意：提供Excel文件在FastDFS中的文件id，而不是文件路径
-    auto worksheets = getWorksheetList(fdfsFileIdOpt.value());
-    if (worksheets.empty()) {
-        throw chat2Data::Chat2DataException(chat2Data::ErrorCode::FILE_EXCEL_WORKSHEETS_GET_FAILED);
-    }
+    return *fdfsFileIdOpt;
+}
 
-    // 4. 保存worksheet映射到数据库
-    for (const auto& worksheetName : worksheets) {
-        std::string tableName = calculateTableName(worksheetName, fileId);
-        WorksheetEntity worksheetEntity(fileId, worksheetName, tableName);
-        if (!_worksheetData->saveWorksheetMappingToDb(worksheetEntity)) {
-            throw chat2Data::Chat2DataException(chat2Data::ErrorCode::FILE_WORKSHEET_SAVE_FAILED);
-        }
-    }
+FileBusiness::~FileBusiness() {
+    stopping=true;
+    if (consumer.joinable()) consumer.join();
+}
 
-    // 5. 通过Excel解析子服务解析Excel文件数据，并通过数据库子服务将worksheet数据保存到数据库
-    if (!importExcelData2DB(fdfsFileIdOpt.value(), fileId, worksheets)) {
+std::string FileBusiness::state(const std::string& id) {
+    return queue->hget("import:v1:"+id,"state").value_or("missing");
+}
+
+std::string FileBusiness::enqueue(const FileInfo& file,const std::string& bytes) {
+    std::lock_guard<std::mutex> lock(enqueueMutex);
+    const auto id=file._fileId;
+    auto current=state(id);
+    if (current!="missing") return current;
+    if (bytes.empty() || !file._fdfsFileId.empty()) throw std::runtime_error("new file ID required");
+    const auto source=storeExcel(id,file._fileName,bytes);
+    queue->eval<long long>(R"(
+        if redis.call('exists',KEYS[1])==1 then return 0 end
+        redis.call('hset',KEYS[1],'state','queued','source',ARGV[2],'attempt',0)
+        redis.call('zadd',KEYS[2],0,ARGV[1])
+        return 1
+    )",{"import:v1:"+id,"imports:due"},{id,source});
+    return state(id);
+}
+
+void FileBusiness::runImports() {
+    while(!stopping) {
+        try {
+            const auto token=chat2Data::Utils::generateUuid();
+            auto id=queue->eval<std::string>(R"(
+                local now=tonumber(redis.call('time')[1])
+                local item=redis.call('zrangebyscore',KEYS[1],0,now,'limit',0,1)[1]
+                if not item then return '' end
+                local key='import:v1:'..item
+                if redis.call('hincrby',key,'attempt',1)>3 then
+                    redis.call('hset',key,'state','failed','token','')
+                    redis.call('zrem',KEYS[1],item)
+                    redis.call('zadd','imports:dead',now,item)
+                    return ''
+                end
+                redis.call('hset',key,'token',ARGV[1],'state','running')
+                redis.call('zadd',KEYS[1],now+300,item)
+                return item
+            )",{"imports:due"},{token});
+            if (!id.empty()) {
+                auto key="import:v1:"+id;
+                bool ok=false;
+                try {
+                    auto src=queue->hget(key,"source").value();
+                    auto file=_fileInfoData->getFileInfoByFileIdFromDb(id);
+                    if (file && file->fdfsFileId()==src) {
+                        finishImport(src,id);
+                        ok=true;
+                    }
+                } catch (...) { WRN("Import attempt failed for {}",id); }
+                queue->eval<long long>(R"(
+                    if redis.call('hget',KEYS[1],'token')~=ARGV[1] then return 0 end
+                    local now=tonumber(redis.call('time')[1])
+                    local attempt=tonumber(redis.call('hget',KEYS[1],'attempt'))
+                    if ARGV[3]=='1' or attempt>=3 then
+                        redis.call('zrem',KEYS[2],ARGV[2])
+                        if ARGV[3]=='1' then
+                            redis.call('hset',KEYS[1],'state','done')
+                            redis.call('expire',KEYS[1],604800)
+                        else
+                            redis.call('hset',KEYS[1],'state','failed')
+                            redis.call('zadd','imports:dead',now,ARGV[2])
+                        end
+                    else
+                        redis.call('hset',KEYS[1],'state','retry')
+                        redis.call('zadd',KEYS[2],now+2^attempt,ARGV[2])
+                    end
+                    return 1
+                )",{key,"imports:due"},{token,id,std::string(ok?"1":"0")});
+                continue;
+            }
+        } catch (...) { std::this_thread::sleep_for(std::chrono::seconds(2)); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+}
+
+void FileBusiness::finishImport(const std::string& source,const std::string& fileId) {
+    auto worksheets=getWorksheetList(source);
+    std::set<std::string> names;
+    std::set<std::string> completed;
+    for (auto& sheet:_worksheetData->getWorksheetMappingsByFileIdFromDb(fileId))
+        completed.insert(sheet.worksheetName());
+    std::vector<std::string> pending;
+    for (auto& sheet:worksheets) {
+        if (!names.insert(calculateTableName(sheet,fileId)).second) throw std::runtime_error("duplicate table name");
+        if (!completed.count(sheet)) pending.push_back(sheet);
+    }
+    if (worksheets.empty() || (!pending.empty() && !importExcelData2DB(source,fileId,pending)))
         throw chat2Data::Chat2DataException(chat2Data::ErrorCode::FILE_EXCEL_PARSE_FAILED);
-    }
-
-    INF("Excel file uploaded successfully: fileId={}, fdfsFileId={}", fileId, fdfsFileIdOpt.value());
-    return fdfsFileIdOpt.value();
+    _worksheetData->deleteWorksheetMappingsCache(fileId);
 }
 
 std::string FileBusiness::uploadSQLiteFile(const std::string& sessionId,
@@ -200,6 +282,9 @@ bool FileBusiness::deleteFile(const std::string& fileId, const std::string& user
     // 1. 从数据库中获取文件信息，并检测文件是否属于当前用户
     auto fileInfo = getFileInfo(fileId, userId);
 
+    const auto job=state(fileId);
+    if (job=="running" || job=="queued" || job=="retry")
+        throw chat2Data::Chat2DataException(chat2Data::ErrorCode::FILE_PARAM_INVALID);
     // 2. 从FastDFS删除文件
     if (!deleteFromFastDFS(fileInfo._fdfsFileId)) {
         WRN("Failed to delete file from FastDFS: fileId={}", fileId);
@@ -376,6 +461,8 @@ bool FileBusiness::associateFileChatSession(const std::string& fileId,
 }
 
 std::vector<std::string> FileBusiness::getWorksheetDBTables(const std::string& fileId) {
+    auto job=state(fileId);
+    if (job!="missing" && job!="done") throw chat2Data::Chat2DataException(chat2Data::ErrorCode::FILE_EXCEL_PARSE_FAILED);
     // 1. 从缓存中获取worksheet映射
     auto cacheResult = _worksheetData->getWorksheetMappingsFromCache(fileId);
     if (cacheResult.has_value()) {
@@ -536,7 +623,9 @@ bool FileBusiness::importExcelData2DB(const std::string& fdfsFileId, const std::
     }
 
     // 2.2 构建rpc请求
+    std::set<std::string> pending(worksheets.begin(),worksheets.end());
     for (const auto& worksheetData : parseResponse.worksheets()) {
+        if (!pending.count(worksheetData.name())) continue;
         std::string tableName = calculateTableName(worksheetData.name(), fileId);
 
         chat2Data::DatabaseService::ImportExcelDataRequest importRequest;
@@ -561,11 +650,14 @@ bool FileBusiness::importExcelData2DB(const std::string& fdfsFileId, const std::
             continue;
         }
 
+        if (!_worksheetData->saveWorksheetMappingToDb(WorksheetEntity(fileId, worksheetData.name(),tableName)))
+            continue;
+        pending.erase(worksheetData.name());
         INF("Successfully imported worksheet {} to database table {}: {} rows",
             worksheetData.name(), tableName, importResponse.result().imported_rows());
     }
 
-    return true;
+    return pending.empty();
 }
 
 chat2Data::fileService::ExcelData FileBusiness::getExcelDataFromDB(const std::string& fileId,

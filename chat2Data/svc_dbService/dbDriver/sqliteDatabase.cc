@@ -1,3 +1,4 @@
+#include <chrono>
 #include "sqliteDatabase.h"
 #include <spdlog/spdlog.h>
 #include <sstream>
@@ -25,7 +26,7 @@ bool SQLiteDatabase::initDatabase() {
     int rc = sqlite3_open_v2(
         _config.dbPath.c_str(),
         &_db,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+        SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
         nullptr);
     if (rc != SQLITE_OK) {
         ERR("SQLite open failed: {}", sqlite3_errmsg(_db));
@@ -48,6 +49,7 @@ void SQLiteDatabase::closeDatabase() {
 }
 
 bool SQLiteDatabase::connect() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检测sqlite是否已连接
     if (_connected) {
         return true;
@@ -71,6 +73,7 @@ bool SQLiteDatabase::connect() {
 }
 
 void SQLiteDatabase::disconnect() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     if (!_connected) {
         return;
     }
@@ -81,6 +84,7 @@ void SQLiteDatabase::disconnect() {
 
 // 检测sqlite数据库连接是否有效
 bool SQLiteDatabase::ping() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检测sqlite是否已连接
     if (!_connected || _db == nullptr) {
         return false;
@@ -99,6 +103,7 @@ bool SQLiteDatabase::ping() {
 
 // 执行查询语句
 std::shared_ptr<QueryResult> SQLiteDatabase::executeQuery(const std::string& sql) {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 创建保存sql执行结果的对象
     auto result = std::make_shared<QueryResult>();
 
@@ -110,6 +115,12 @@ std::shared_ptr<QueryResult> SQLiteDatabase::executeQuery(const std::string& sql
     }
 
     // 3. 准备预编译语句
+    using Clock=std::chrono::steady_clock;
+    auto deadline=Clock::now()+std::chrono::seconds(10);
+    sqlite3_progress_handler(_db,1000,[](void* d)->int {
+        return Clock::now() >= *static_cast<Clock::time_point*>(d);
+    }, &deadline);
+    struct Reset { sqlite3* db; ~Reset(){sqlite3_progress_handler(db,0,nullptr,nullptr);} } reset{_db};
     sqlite3_stmt* stmt = nullptr;
     int rc = sqlite3_prepare_v2(_db, sql.c_str(), -1, &stmt, nullptr);
     if (rc != SQLITE_OK) {
@@ -152,7 +163,7 @@ std::shared_ptr<QueryResult> SQLiteDatabase::executeQuery(const std::string& sql
     }
 
     // 5. 执行查询操作，逐行获取结果
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    while ((rc=sqlite3_step(stmt)) == SQLITE_ROW) {
         std::vector<std::string> rowData;
         for (int i = 0; i < columnCount; ++i) {
             int type = sqlite3_column_type(stmt, i);
@@ -183,6 +194,12 @@ std::shared_ptr<QueryResult> SQLiteDatabase::executeQuery(const std::string& sql
     }
 
     // 6. 关闭预编译句柄
+    if (rc!=SQLITE_DONE) {
+        result->_success=false;
+        result->_errorMsg=sqlite3_errmsg(_db);
+        sqlite3_finalize(stmt);
+        return result;
+    }
     sqlite3_finalize(stmt);
 
     // 7. 设置查询成功并返回
@@ -192,6 +209,7 @@ std::shared_ptr<QueryResult> SQLiteDatabase::executeQuery(const std::string& sql
 
 // 执行修改语句
 std::shared_ptr<QueryResult> SQLiteDatabase::executeModify(const std::string& sql) {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 创建保存sql执行结果的对象
     auto result = std::make_shared<QueryResult>();
 
@@ -223,6 +241,7 @@ std::shared_ptr<QueryResult> SQLiteDatabase::executeModify(const std::string& sq
 
 // 执行预处理查询语句
 std::shared_ptr<QueryResult> SQLiteDatabase::executePreparedQuery(const std::string& sql, const std::vector<PreparedParam>& params) {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 创建保存sql执行结果的对象
     auto result = std::make_shared<QueryResult>();
 
@@ -305,6 +324,7 @@ std::shared_ptr<QueryResult> SQLiteDatabase::executePreparedQuery(const std::str
 
 // 执行预处理修改语句
 std::shared_ptr<QueryResult> SQLiteDatabase::executePreparedModify(const std::string& sql, const std::vector<PreparedParam>& params) {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 创建保存sql执行结果的对象
     auto result = std::make_shared<QueryResult>();
 
@@ -343,6 +363,7 @@ std::shared_ptr<QueryResult> SQLiteDatabase::executePreparedModify(const std::st
 
 // 开始事务
 bool SQLiteDatabase::beginTransaction() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检查sqlite连接是否有效
     if (!_connected || _db == nullptr) {
         return false;
@@ -360,6 +381,7 @@ bool SQLiteDatabase::beginTransaction() {
 }
 
 bool SQLiteDatabase::commit() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检查sqlite连接是否有效
     if (!_connected || _db == nullptr) {
         return false;
@@ -377,6 +399,7 @@ bool SQLiteDatabase::commit() {
 }
 
 bool SQLiteDatabase::rollback() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检查sqlite连接是否有效
     if (!_connected || _db == nullptr) {
         return false;

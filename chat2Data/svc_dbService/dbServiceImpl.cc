@@ -210,6 +210,8 @@ void DBServiceImpl::ExecuteSQL(
 
     try {
         // 4. 执行SQL语句
+        if (!_dbBusiness->ownsConnection(connectionId,request->user_id()))
+            throw chat2Data::Chat2DataException(chat2Data::ErrorCode::DB_CONNECTION_NOT_EXISTS);
         auto sqlResponse = _dbBusiness->executeSQL(connectionId, sql);
 
         // 5. 构建rpc响应
@@ -300,6 +302,8 @@ void DBServiceImpl::GetTableStruct(
 
     try {
         // 4. 获取表结构
+        if (!_dbBusiness->ownsConnection(connectionId,request->user_id()))
+            throw chat2Data::Chat2DataException(chat2Data::ErrorCode::DB_CONNECTION_NOT_EXISTS);
         auto tableStruct = _dbBusiness->getTableStruct(connectionId, tableName);
 
         // 5. 构建rpc响应

@@ -61,6 +61,8 @@ message GetFileInfoResponse {
 // 5. attachment传输文件数据时，不需要序列化，而且是零拷贝传输，效率非常高
 // 6. 先调用 UploadFileInfo 上传文件元数据，拿到file_id，再调用UploadFile上传文件数据
 message UploadFileRequest {
+  bool background = 5;
+  bool poll = 6;
   string request_id = 1;             // 请求ID
   string session_id = 2;             // 会话ID
   string file_id = 3;                // 文件ID
@@ -68,6 +70,7 @@ message UploadFileRequest {
 }
 
 message UploadFileResponse {
+  string state = 4;
   string request_id = 1;             // 请求ID
   int32 error_code = 2;              // 错误码
   string error_msg = 3;              // 错误信息
@@ -230,6 +233,7 @@ message GetSQLiteFileResponse {
 
 /////////////////////// 获取Worksheet数据库表名列表 ///////////////////////
 message GetWorksheetDBTablesRequest {
+  string user_id = 4;
   string request_id = 1;             // 请求ID
   string session_id = 2;             // 会话ID
   string file_id = 3;                // 文件ID

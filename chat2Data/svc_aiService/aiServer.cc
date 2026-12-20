@@ -113,7 +113,7 @@ std::shared_ptr<AIServiceServer> AIServiceBuilder::builder() {
     std::shared_ptr<AIBusiness> aiBusiness = std::make_shared<AIBusiness>(
         chatSdk,
         chatSessionMgr,
-        _svcChannels
+        _svcChannels, redis
     );
 
     // 8. 实例化接口层对象

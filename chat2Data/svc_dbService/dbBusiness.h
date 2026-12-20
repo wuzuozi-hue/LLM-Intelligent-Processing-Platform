@@ -35,6 +35,7 @@ struct TempTableBackup {
 
 class DBBusiness {
 public:
+    bool ownsConnection(const std::string& id,const std::string& user);
     DBBusiness(std::shared_ptr<DBConnMgr> connMgr, std::shared_ptr<biterpc::SvcChannels> svcChannels, MySQLConfig defaultMySQLConfig);
     // 新建数据库连接
     std::string connectDatabase(const std::string& userId, const chat2Data::DatabaseService::DatabaseConfig& config);
@@ -91,6 +92,7 @@ private:
     std::shared_ptr<biterpc::SvcChannels> _svcChannels;                 // 信道管理器
     // key: 连接ID, value: 临时表备份列表
     std::map<std::string, std::vector<TempTableBackup>> _tempTableMap;  // 临时表备份映射表
+    std::mutex _importMutex;
     std::mutex _tempTableMapMutex;                                     // 临时表备份映射表互斥锁
     const static int BATCH_SIZE = 100;                                // 批量插入数据的批次大小
 };

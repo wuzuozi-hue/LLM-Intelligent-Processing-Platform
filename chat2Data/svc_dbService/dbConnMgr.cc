@@ -69,7 +69,7 @@ std::string DBConnMgr::createConnection(const std::string& userId, std::shared_p
 }
 
 std::shared_ptr<ConnInfo> DBConnMgr::getConnection(const std::string& connectionId) {
-    std::shared_lock<std::shared_mutex> lock(_mutex);
+    std::unique_lock<std::shared_mutex> lock(_mutex);
 
     // 查找指定连接ID的连接信息，并检测该连接是否有效
     auto it = _connections.find(connectionId);

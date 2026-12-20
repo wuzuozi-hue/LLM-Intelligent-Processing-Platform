@@ -1124,6 +1124,8 @@ void GatewayServiceImpl::handleFileUpload(const httplib::Request& req, httplib::
     brpc::Controller controller;
     controller.request_attachment().append(req.body);
     chat2Data::fileService::FileService_Stub fileStub(fileChannel.get());
+    request.set_background(req.has_param("background"));
+    request.set_poll(req.has_param("poll"));
     fileStub.UploadFile(&controller, &request, &response, nullptr);
 
     // 6. 检测rpc调用是否成功
@@ -1143,9 +1145,10 @@ void GatewayServiceImpl::handleFileUpload(const httplib::Request& req, httplib::
     responseJson["errorCode"] = response.error_code();
     responseJson["errorMsg"] = response.error_msg();
 
+    responseJson["data"]["state"]=response.state();
     auto jsonStr = biteutil::JSON::serialize(responseJson);
     if (jsonStr) {
-        sendJsonResponse(res, jsonStr.value());
+        sendJsonResponse(res, jsonStr.value(), response.state()=="queued" ? 202 : 200);
     } else {
         sendErrorResponse(res, requestId, 500, "Internal server error");
     }
@@ -2498,8 +2501,7 @@ void GatewayServiceImpl::handleAiChat(const httplib::Request& req, httplib::Resp
                 return false;
             }
             // 将AI子服务返回的SSE数据块直接写入响应流
-            dataSink.write(data, len);
-            return true;
+            return dataSink.write(data, len);
         };
 
         // 7.7 发送HTTP请求

@@ -1,4 +1,7 @@
 #pragma once
+#include "../common/workPool.h"
+#include <bite_scaffold/rpc.h>
+#include <sw/redis++/redis.h>
 
 #include <memory>
 #include <string>
@@ -18,7 +21,7 @@ class AIBusiness {
 public:
     AIBusiness(std::shared_ptr<ai_chat_sdk::ChatSDK> chatSdk,
                std::shared_ptr<ChatSessionMgr> chatSessionMgr,
-               std::shared_ptr<biterpc::SvcChannels> svcChannels);
+               std::shared_ptr<biterpc::SvcChannels> svcChannels, std::shared_ptr<sw::redis::Redis> redis);
 
     // 获取可用的模型列表
     std::vector<ModelInfo> getAvailableModels();
@@ -54,6 +57,8 @@ private:
     std::shared_ptr<ai_chat_sdk::ChatSDK> _chatSdk;           // ChatSDK实例
     std::shared_ptr<ChatSessionMgr> _chatSessionMgr;         // 会话管理器
     std::shared_ptr<biterpc::SvcChannels> _svcChannels;      // RPC通信
+    std::shared_ptr<sw::redis::Redis> _redis;
+    chat2Data::WorkPool _pool{3, 12, 2};
 };
 
 } // namespace aiService

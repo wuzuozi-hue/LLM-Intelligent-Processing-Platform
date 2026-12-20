@@ -141,13 +141,19 @@ window.FileAPI = {
     async uploadFile(file, fileId) {
         const url = `${CONFIG.API_BASE_URL}${CONFIG.FILE_SERVER.UPLOAD_FILE}?requestId=${APP_STATE.user.requestId}&sessionId=${SessionManager.getSessionId() || ''}&fileId=${fileId}`;
 
-        return await apiRequest(url, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/octet-stream'
-            },
-            body: file
+        const send = suffix => apiRequest(url + suffix, {
+            method: 'POST', headers: {'Content-Type':'application/octet-stream'},
+            body: suffix === '&poll' ? null : file
         });
+        let response = await send('&background');
+        for (let i=0; response.success && ['queued','running','retry'].includes(response.data?.state); ++i) {
+            if (i>=240) throw new Error('导入仍在后台运行，请稍后刷新文件列表');
+            await new Promise(resolve => setTimeout(resolve,1000));
+            response = await send('&poll');
+        }
+        if (response.success && response.data?.state && response.data.state !== 'done')
+            throw new Error('工作表导入失败，请检查原文件及导入任务状态');
+        return response;
     },
 
     // 下载文件

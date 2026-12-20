@@ -45,6 +45,7 @@ void MySQLDatabase::closeMysql() {
 }
 
 bool MySQLDatabase::connect() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检测是否已连接MySQL
     if (_connected) {
         return true;
@@ -85,12 +86,15 @@ bool MySQLDatabase::connect() {
     }
 
     // 5. MySQL连接成功，设置连接状态
+    if (mysql_query(_mysql,"SET SESSION MAX_EXECUTION_TIME=10000") != 0)
+        WRN("MAX_EXECUTION_TIME unavailable on this server");
     _connected = true;
     INF("MySQL connected successfully to {}:{}/{}",_config.host, _config.port, _config.database);
     return true;
 }
 
 void MySQLDatabase::disconnect() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检测是否已连接MySQL
     if (!_connected) {
         return;
@@ -103,6 +107,7 @@ void MySQLDatabase::disconnect() {
 
 // 检查MySQL连接是否有效
 bool MySQLDatabase::ping() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检测是否已连接MySQL
     if (!_connected || _mysql == nullptr) {
         return false;
@@ -151,6 +156,7 @@ std::string MySQLDatabase::convertColumnType(enum_field_types type, unsigned int
 
 // 执行查询
 std::shared_ptr<QueryResult> MySQLDatabase::executeQuery(const std::string& sql) {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 创建保存sql执行结果的对象
     auto result = std::make_shared<QueryResult>();
 
@@ -162,7 +168,7 @@ std::shared_ptr<QueryResult> MySQLDatabase::executeQuery(const std::string& sql)
     }
 
     // 3. 执行查询操作
-    int queryResult = mysql_real_query(_mysql, sql.c_str(), sql.length() + 1);
+    int queryResult = mysql_real_query(_mysql, sql.c_str(), sql.length());
     if (queryResult != 0) {
         result->_success = false;
         result->_errorMsg = mysql_error(_mysql);
@@ -227,6 +233,7 @@ std::shared_ptr<QueryResult> MySQLDatabase::executeQuery(const std::string& sql)
 
 // 执行修改
 std::shared_ptr<QueryResult> MySQLDatabase::executeModify(const std::string& sql) {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 创建保存sql执行结果的对象
     auto result = std::make_shared<QueryResult>();
 
@@ -238,7 +245,7 @@ std::shared_ptr<QueryResult> MySQLDatabase::executeModify(const std::string& sql
     }
 
     // 3. 执行修改操作
-    int queryResult = mysql_real_query(_mysql, sql.c_str(), sql.length() + 1);
+    int queryResult = mysql_real_query(_mysql, sql.c_str(), sql.length());
     if (queryResult != 0) {
         result->_success = false;
         result->_errorMsg = mysql_error(_mysql);
@@ -254,6 +261,7 @@ std::shared_ptr<QueryResult> MySQLDatabase::executeModify(const std::string& sql
 
 // 执行预编译查询
 std::shared_ptr<QueryResult> MySQLDatabase::executePreparedQuery(const std::string& sql, const std::vector<PreparedParam>& params) {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 创建保存sql执行结果的对象
     auto result = std::make_shared<QueryResult>();
 
@@ -273,7 +281,7 @@ std::shared_ptr<QueryResult> MySQLDatabase::executePreparedQuery(const std::stri
     }
 
     // 4. 准备预编译语句
-    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.length() + 1) != 0) {
+    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.length()) != 0) {
         result->_success = false;
         result->_errorMsg = mysql_stmt_error(stmt);
         ERR("MySQL stmt prepare failed: {}", result->_errorMsg);
@@ -318,6 +326,7 @@ std::shared_ptr<QueryResult> MySQLDatabase::executePreparedQuery(const std::stri
 
 // 执行预编译修改
 std::shared_ptr<QueryResult> MySQLDatabase::executePreparedModify(const std::string& sql, const std::vector<PreparedParam>& params) {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 创建保存sql执行结果的对象
     auto result = std::make_shared<QueryResult>();
 
@@ -337,7 +346,7 @@ std::shared_ptr<QueryResult> MySQLDatabase::executePreparedModify(const std::str
     }
 
     // 4. 准备预编译语句
-    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.length() + 1) != 0) {
+    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.length()) != 0) {
         result->_success = false;
         result->_errorMsg = mysql_stmt_error(stmt);
         ERR("MySQL stmt prepare failed: {}", result->_errorMsg);
@@ -375,6 +384,7 @@ std::shared_ptr<QueryResult> MySQLDatabase::executePreparedModify(const std::str
 
 // 开启事务
 bool MySQLDatabase::beginTransaction() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检查数据库是否已连接
     if (!_connected || _mysql == nullptr) {
         return false;
@@ -390,6 +400,7 @@ bool MySQLDatabase::beginTransaction() {
 
 // 提交事务
 bool MySQLDatabase::commit() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检查数据库是否已连接
     if (!_connected || _mysql == nullptr) {
         return false;
@@ -406,6 +417,7 @@ bool MySQLDatabase::commit() {
 
 // 回滚事务
 bool MySQLDatabase::rollback() {
+    std::lock_guard<std::recursive_mutex> guard(handleLock);
     // 1. 检查数据库是否已连接
     if (!_connected || _mysql == nullptr) {
         return false;
